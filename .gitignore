@@ -1,0 +1,17 @@
+# 建置產物
+build/
+DerivedData/
+*.xcresult
+xcuserdata/
+*.xcuserstate
+
+# macOS
+.DS_Store
+
+# 機密
+.env
+*.p12
+
+# 第三方參考素材（非本專案原創，不公開散布）
+完成參考圖/
+規格書.md
