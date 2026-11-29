@@ -134,37 +134,146 @@ final class DemoDataProvider: MarketDataProvider, @unchecked Sendable {
         })
     }
 
-    func fundamentals(code: String) async throws -> FundamentalBundle {
+    func fundamentals(code: String) async throws -> FundamentalBundle { Self.makeFundamentals(code: code) }
+
+    // MARK: 示範財報（擬真且前後一致）
+
+    /// 公司財務輪廓：股數、目標本益比、毛利率、費用率、季成長率、ROE、配息率
+    struct FinancialProfile: Equatable {
+        let shares: Double
+        let per: Double
+        let grossMargin: Double
+        let opexRatio: Double
+        let quarterlyGrowth: Double
+        let roe: Double
+        let payout: Double
+        let debtRatio: Double
+    }
+
+    static func profile(_ code: String) -> FinancialProfile {
+        switch code {
+        // 知名個股採接近真實的輪廓（數值仍為模擬）
+        case "2330": return .init(shares: 2.593e10, per: 22, grossMargin: 0.58, opexRatio: 0.10, quarterlyGrowth: 0.06, roe: 0.30, payout: 0.35, debtRatio: 32)
+        case "2317": return .init(shares: 1.39e10, per: 14, grossMargin: 0.063, opexRatio: 0.032, quarterlyGrowth: 0.03, roe: 0.11, payout: 0.55, debtRatio: 58)
+        case "2454": return .init(shares: 1.6e9, per: 20, grossMargin: 0.48, opexRatio: 0.30, quarterlyGrowth: 0.04, roe: 0.22, payout: 0.85, debtRatio: 35)
+        default:
+            var r = SeededRandom(code + "profile")
+            let gm = r.range(0.12, 0.50)
+            return .init(shares: r.range(2e8, 3e9), per: r.range(10, 28), grossMargin: gm,
+                         opexRatio: r.range(0.04, gm * 0.6), quarterlyGrowth: r.range(-0.01, 0.05),
+                         roe: r.range(0.08, 0.30), payout: r.range(0.4, 0.85), debtRatio: r.range(20, 65))
+        }
+    }
+
+    /// 月營收季節性（2 月工作天少、年底旺季）
+    static let seasonality: [Double] = [0.96, 0.84, 1.0, 0.98, 1.0, 1.02, 1.0, 1.02, 1.03, 1.05, 1.03, 1.07]
+
+    /// 最近已公布財報的季別：Q1～Q3 季末後 45 天、Q4（年報）隔年 3/31
+    static func latestReportedQuarter(now: Date) -> (year: Int, quarter: Int) {
+        let cal = Fmt.calendar
+        var y = cal.component(.year, from: now)
+        var q = (cal.component(.month, from: now) - 1) / 3 + 1
+        while true {
+            (y, q) = q == 1 ? (y - 1, 4) : (y, q - 1)
+            let endMonth = q * 3
+            let quarterEnd = cal.date(from: DateComponents(year: y, month: endMonth + 1, day: 1))!
+            let deadline = cal.date(byAdding: .day, value: q == 4 ? 90 : 45, to: quarterEnd)!
+            if now >= deadline { return (y, q) }
+        }
+    }
+
+    /// 最近已公布的月營收月份：每月 10 日前公布上月營收
+    static func latestPublishedMonth(now: Date) -> (year: Int, month: Int) {
+        let cal = Fmt.calendar
+        let back = cal.component(.day, from: now) >= 10 ? 1 : 2
+        let d = cal.date(byAdding: .month, value: -back, to: now)!
+        return (cal.component(.year, from: d), cal.component(.month, from: d))
+    }
+
+    /// 由月營收序列計算最新月與累計年增率
+    static func revenueGrowth(_ months: [MonthRevenue]) -> (latest: Double?, cumulative: Double?) {
+        guard let last = months.last else { return (nil, nil) }
+        let lookup = Dictionary(months.map { ("\($0.year)-\($0.month)", $0.revenue) }, uniquingKeysWith: { a, _ in a })
+        let thisYear = (1...last.month).compactMap { lookup["\(last.year)-\($0)"] }
+        let lastYear = (1...last.month).compactMap { lookup["\(last.year - 1)-\($0)"] }
+        let cum: Double? = thisYear.count == last.month && lastYear.count == last.month
+            ? (thisYear.reduce(0, +) / lastYear.reduce(0, +) - 1) * 100 : nil
+        return (last.yoy, cum)
+    }
+
+    /// 產生示範財報：先產生月營收，再加總成季營收，確保月／季／年數字一致；
+    /// 並以「近四季 EPS × 目標本益比 ≈ 股價」縮放，讓估值與股價對得上。
+    static func makeFundamentals(code: String, now: Date = Date()) -> FundamentalBundle {
         var r = SeededRandom(code + "q")
+        let p = profile(code)
+        let price = basePrice(code)
+        let (ry, rq) = latestReportedQuarter(now: now)
+        let (my, mm) = latestPublishedMonth(now: now)
+        let startYear = ry - 6
+
+        // 1. 月營收（未縮放）
+        var raw: [(y: Int, m: Int, v: Double)] = []
+        var i = 0
+        var y = startYear, m = 1
+        while (y, m) <= (my, mm) {
+            let trend = pow(1 + p.quarterlyGrowth, Double(i) / 3)
+            raw.append((y, m, trend * seasonality[m - 1] * (1 + r.range(-0.06, 0.06))))
+            i += 1
+            (y, m) = m == 12 ? (y + 1, 1) : (y, m + 1)
+        }
+        let monthValue = Dictionary(raw.map { ("\($0.y)-\($0.m)", $0.v) }, uniquingKeysWith: { a, _ in a })
+
+        // 2. 季財報（未縮放）：毛利率、營益率穩定，只有小幅波動
+        struct RawQ { let y: Int; let q: Int; let rev: Double; let gross: Double; let op: Double; let net: Double }
+        var rawQ: [RawQ] = []
+        y = startYear
+        var q = 1
+        while (y, q) <= (ry, rq) {
+            let rev = (1...3).map { monthValue["\(y)-\((q - 1) * 3 + $0)"] ?? 0 }.reduce(0, +)
+            let gm = p.grossMargin + r.range(-0.015, 0.015)
+            let om = max(gm - p.opexRatio + r.range(-0.01, 0.01), 0.005)
+            let nm = om * 0.82 + r.range(-0.004, 0.006)   // 稅後並含少量業外
+            rawQ.append(RawQ(y: y, q: q, rev: rev, gross: rev * gm, op: rev * om, net: rev * nm))
+            (y, q) = q == 4 ? (y + 1, 1) : (y, q + 1)
+        }
+
+        // 3. 縮放：近四季淨利 = 股價 ÷ 目標本益比 × 股數
+        let trailingRawNet = rawQ.suffix(4).map(\.net).reduce(0, +)
+        let scale = price / p.per * p.shares / max(trailingRawNet, 1e-9)
+        func eps(_ net: Double) -> Double { (net * scale / p.shares * 100).rounded() / 100 }
+
         var b = FundamentalBundle()
-        let price = Self.basePrice(code)
-        let labels = ["24Q4", "25Q1", "25Q2", "25Q3", "25Q4", "26Q1", "26Q2", "26Q3"]
-        var eps = price / r.range(60, 120)
-        let shares = r.range(1e9, 2.6e10)
-        for l in labels {
-            eps *= 1 + r.range(-0.05, 0.14)
-            let net = eps * shares
-            let margin = r.range(0.12, 0.5)
-            let rev = net / margin
-            b.quarters.append(QuarterReport(quarter: "20" + l, revenue: rev, grossProfit: rev * r.range(margin + 0.05, 0.62),
-                                            operatingIncome: rev * (margin + 0.04), netIncome: net, eps: (eps * 100).rounded() / 100))
+        let allQuarters = rawQ.map {
+            QuarterReport(quarter: "\($0.y)Q\($0.q)", revenue: $0.rev * scale, grossProfit: $0.gross * scale,
+                          operatingIncome: $0.op * scale, netIncome: $0.net * scale, eps: eps($0.net))
         }
-        b.annualEPS = [2025: b.quarters[1...4].map(\.eps).reduce(0, +)]
-        let qRev = b.quarters.last!.revenue / 3
-        let now = Fmt.calendar.dateComponents([.year, .month], from: Date())
-        var y = now.year!, m = now.month! - 1
-        var months: [MonthRevenue] = []
-        for _ in 0..<14 {
-            if m == 0 { m = 12; y -= 1 }
-            months.append(MonthRevenue(year: y, month: m, revenue: qRev * r.range(0.9, 1.25), yoy: r.range(-10, 65)))
-            m -= 1
+        b.quarters = Array(allQuarters.suffix(8))
+        for year in Set(rawQ.map(\.y)) {
+            let qs = allQuarters.filter { $0.quarter.hasPrefix("\(year)Q") }
+            if qs.count == 4 { b.annualEPS[year] = (qs.map(\.eps).reduce(0, +) * 100).rounded() / 100 }
         }
-        b.monthRevenues = months.reversed()
-        let trailing = b.quarters.suffix(4).map(\.eps).reduce(0, +)
-        b.valuation = Valuation(per: price / trailing, pbr: r.range(1.2, 8), dividendYield: r.range(0.8, 6))
-        b.health = FinancialHealth(debtRatio: r.range(20, 75), currentRatio: r.range(110, 300),
-                                   cash: shares * r.range(5, 60), freeCashFlow: shares * r.range(-2, 15),
-                                   equity: b.quarters.suffix(4).map(\.netIncome).reduce(0, +) / r.range(0.12, 0.4))
+
+        // 4. 月營收（縮放＋年增率）
+        let months = raw.map { e -> MonthRevenue in
+            let prev = monthValue["\(e.y - 1)-\(e.m)"]
+            return MonthRevenue(year: e.y, month: e.m, revenue: e.v * scale,
+                                yoy: prev.map { (e.v / $0 - 1) * 100 } ?? 0)
+        }
+        b.monthRevenues = Array(months.suffix(24))   // 兩年，足以計算累計年增率
+
+        // 5. 估值與財務體質
+        let trailing4 = allQuarters.suffix(4)
+        let trailingEPS = trailing4.map(\.eps).reduce(0, +)
+        let trailingNet = trailing4.map(\.netIncome).reduce(0, +)
+        let trailingRev = trailing4.map(\.revenue).reduce(0, +)
+        let equity = trailingNet / p.roe
+        let lastYearEPS = b.annualEPS[b.annualEPS.keys.max() ?? 0] ?? trailingEPS
+        b.valuation = Valuation(per: trailingEPS > 0 ? price / trailingEPS : nil,
+                                pbr: price * p.shares / equity,
+                                dividendYield: max(lastYearEPS, 0) * p.payout / price * 100)
+        b.health = FinancialHealth(debtRatio: p.debtRatio, currentRatio: r.range(120, 280),
+                                   cash: trailingRev * r.range(0.15, 0.6),
+                                   freeCashFlow: trailingNet * r.range(0.6, 1.3), equity: equity)
         return b
     }
 
@@ -201,11 +310,14 @@ final class DemoDataProvider: MarketDataProvider, @unchecked Sendable {
             row.changePercent = r.range(-4, 5)
             row.tradeValue = r.range(5e7, 3e10)
             row.volume = row.tradeValue / close / 1000
-            row.per = r.range(8, 35)
-            row.pbr = r.range(0.9, 9)
-            row.dividendYield = r.range(0.5, 7)
-            row.revenueYoY = r.range(-20, 80)
-            row.cumRevenueYoY = r.range(-15, 70)
+            // 估值與營收成長取自示範財報，和個股頁數字一致
+            let f = Self.makeFundamentals(code: s.code)
+            let growth = Self.revenueGrowth(f.monthRevenues)
+            row.per = f.valuation.per
+            row.pbr = f.valuation.pbr
+            row.dividendYield = f.valuation.dividendYield
+            row.revenueYoY = growth.latest
+            row.cumRevenueYoY = growth.cumulative
             return row
         }
     }

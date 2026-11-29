@@ -425,7 +425,86 @@ final class DemoProviderTests: XCTestCase {
     func testFundamentalsShape() async throws {
         let f = try await DemoDataProvider().fundamentals(code: "2330")
         XCTAssertEqual(f.quarters.count, 8)
-        XCTAssertEqual(f.monthRevenues.count, 14)
+        XCTAssertEqual(f.monthRevenues.count, 24)
         XCTAssertFalse(EarningsForecast.forecast(quarters: f.quarters, revenues: f.monthRevenues, price: 2180).isEmpty)
+    }
+}
+
+/// 示範財報擬真度與一致性
+final class DemoFundamentalsTests: XCTestCase {
+
+    func taipei(_ y: Int, _ m: Int, _ d: Int) -> Date {
+        Fmt.calendar.date(from: DateComponents(year: y, month: m, day: d, hour: 12))!
+    }
+
+    func testReportingSchedule() {
+        // 11/29：Q3 已於 11/14 前公布；10 月營收已於 11/10 前公布
+        XCTAssertTrue(DemoDataProvider.latestReportedQuarter(now: taipei(2026, 11, 29)) == (2026, 3))
+        XCTAssertTrue(DemoDataProvider.latestReportedQuarter(now: taipei(2026, 11, 10)) == (2026, 2))
+        // 3/31 前年報尚未截止 → 仍為前年 Q3
+        XCTAssertTrue(DemoDataProvider.latestReportedQuarter(now: taipei(2027, 3, 20)) == (2026, 3))
+        XCTAssertTrue(DemoDataProvider.latestReportedQuarter(now: taipei(2027, 4, 2)) == (2026, 4))
+        XCTAssertTrue(DemoDataProvider.latestPublishedMonth(now: taipei(2026, 11, 29)) == (2026, 10))
+        XCTAssertTrue(DemoDataProvider.latestPublishedMonth(now: taipei(2026, 11, 5)) == (2026, 9))
+        XCTAssertTrue(DemoDataProvider.latestPublishedMonth(now: taipei(2027, 1, 12)) == (2026, 12))
+    }
+
+    func testQuartersEqualSumOfMonths() {
+        let f = DemoDataProvider.makeFundamentals(code: "2330", now: taipei(2026, 11, 29))
+        XCTAssertEqual(f.quarters.last?.quarter, "2026Q3")
+        XCTAssertEqual(f.monthRevenues.last.map { "\($0.year)/\($0.month)" }, "2026/10")
+        let q3Months = f.monthRevenues.filter { $0.year == 2026 && (7...9).contains($0.month) }.map(\.revenue).reduce(0, +)
+        XCTAssertEqual(f.quarters.last!.revenue, q3Months, accuracy: q3Months * 1e-9)
+    }
+
+    func testValuationMatchesPrice() {
+        for s in DemoDataProvider.stocks {
+            let f = DemoDataProvider.makeFundamentals(code: s.code)
+            let trailing = EarningsForecast.trailingEPS(f.quarters)!
+            let per = f.valuation.per!
+            XCTAssertEqual(trailing * per, DemoDataProvider.basePrice(s.code), accuracy: 0.01, s.code)
+            XCTAssertEqual(per, DemoDataProvider.profile(s.code).per, accuracy: DemoDataProvider.profile(s.code).per * 0.02, s.code)
+        }
+    }
+
+    func testMarginsAreStable() {
+        for s in DemoDataProvider.stocks {
+            let f = DemoDataProvider.makeFundamentals(code: s.code)
+            let gm = f.quarters.map(\.grossMargin)
+            XCTAssertLessThan(gm.max()! - gm.min()!, 3.5, "\(s.code) 毛利率波動過大")
+            XCTAssertTrue(f.quarters.allSatisfy { $0.grossMargin > $0.operatingMargin && $0.operatingMargin > $0.netMargin }, s.code)
+            // 季營收不應出現倍數跳動
+            for (a, b) in zip(f.quarters, f.quarters.dropFirst()) {
+                XCTAssertLessThan(abs(b.revenue / a.revenue - 1), 0.3, s.code)
+            }
+        }
+    }
+
+    func testAnnualEPSAndYoY() {
+        let f = DemoDataProvider.makeFundamentals(code: "2454", now: taipei(2026, 11, 29))
+        XCTAssertGreaterThanOrEqual(f.annualEPS.count, 5)
+        for y in f.annualEPS.keys {
+            let qs = DemoDataProvider.makeFundamentals(code: "2454", now: taipei(2026, 11, 29)).quarters
+                .filter { $0.quarter.hasPrefix("\(y)Q") }
+            if qs.count == 4 { XCTAssertEqual(f.annualEPS[y]!, qs.map(\.eps).reduce(0, +), accuracy: 0.011) }
+        }
+        let growth = DemoDataProvider.revenueGrowth(f.monthRevenues)
+        XCTAssertNotNil(growth.latest)
+        XCTAssertNotNil(growth.cumulative)
+        // 成長型輪廓的年增率應落在合理範圍
+        XCTAssertTrue((-30...60).contains(growth.latest!))
+    }
+
+    func testSnapshotConsistentWithFundamentals() async throws {
+        let rows = try await DemoDataProvider().marketSnapshot()
+        let tsmc = try XCTUnwrap(rows.first { $0.code == "2330" })
+        let f = DemoDataProvider.makeFundamentals(code: "2330")
+        XCTAssertEqual(tsmc.per, f.valuation.per)
+        XCTAssertEqual(tsmc.revenueYoY, f.monthRevenues.last?.yoy)
+        XCTAssertNotNil(tsmc.cumRevenueYoY)
+    }
+
+    func testDeterministic() {
+        XCTAssertEqual(DemoDataProvider.makeFundamentals(code: "6669"), DemoDataProvider.makeFundamentals(code: "6669"))
     }
 }
